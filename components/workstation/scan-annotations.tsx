@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { Niivue } from "@niivue/niivue";
+import type { NiiVue } from "@niivue/niivue";
 import {
   annotationMetadata,
   assertAnnotationTarget,
@@ -9,7 +9,10 @@ import {
   type AnnotationRecord,
 } from "@/lib/annotations";
 import { openAnnotations, type AnnotationHandle } from "@/lib/annotation-store";
-import { bindAnnotationViewer } from "@/lib/annotation-viewer";
+import {
+  bindAnnotationViewer,
+  setPen as setViewerPen,
+} from "@/lib/annotation-viewer";
 import { downloadBlob } from "./controls";
 export function ScanAnnotations({
   getViewer,
@@ -20,7 +23,7 @@ export function ScanAnnotations({
   open = true,
   onLocate,
 }: {
-  getViewer: () => Niivue | null;
+  getViewer: () => NiiVue | null;
   ready: boolean;
   source: string;
   name: string;
@@ -107,16 +110,13 @@ export function ScanAnnotations({
   function chooseTool(value: string) {
     if (!viewer || !record) return;
     setTool(value);
-    viewer.setDrawingEnabled(value === "draw" || value === "erase");
-    if (value === "draw" || value === "erase")
-      viewer.setPenValue(value === "erase" ? 0 : Number(pen));
-    viewer.setMouseEventConfig({
-      leftButton: {
-        primary: value === "distance" ? 2 : value === "angle" ? 7 : 8,
-        withShift: 3,
-      },
-      rightButton: 9,
-      centerButton: 3,
+    setViewerPen(
+      viewer,
+      value === "draw" ? Number(pen) : value === "erase" ? 0 : null,
+    );
+    Object.assign(viewer, {
+      primaryDragMode: value === "distance" ? 2 : value === "angle" ? 7 : 8,
+      secondaryDragMode: 9,
     });
   }
   async function act(operation: () => Promise<void>) {
@@ -160,8 +160,8 @@ export function ScanAnnotations({
                 value={pen}
                 onChange={(e) => {
                   setPen(e.target.value);
-                  if (tool === "draw")
-                    viewer?.setPenValue(Number(e.target.value));
+                  if (viewer && tool === "draw")
+                    setViewerPen(viewer, Number(e.target.value));
                 }}
               >
                 {record.labels.map((l) => (
@@ -240,12 +240,10 @@ export function ScanAnnotations({
                   if (!viewer) return;
                   const v = m.value;
                   viewer.setFrame4D(viewer.volumes[0].id, m.frame);
-                  viewer.scene.crosshairPos = Array.from(
-                    viewer.mm2frac(
-                      "distance" in v ? v.startMM : v.firstLineMM.start,
-                    ),
-                  ) as [number, number, number];
-                  viewer.setSliceType(v.sliceType);
+                  viewer.model.scene.crosshairPos = viewer.model.mm2scene(
+                    "distance" in v ? v.startMM : v.firstLineMM.start,
+                  );
+                  viewer.sliceType = v.sliceType;
                   locate.current?.(v.sliceType);
                   viewer.drawScene();
                 }}
@@ -319,11 +317,7 @@ export function ScanAnnotations({
               disabled={!record.bitmap}
               onClick={() =>
                 void act(async () => {
-                  await viewer?.saveImage({
-                    filename: "nmrview-labels.nii.gz",
-                    isSaveDrawing: true,
-                    volumeByIndex: 0,
-                  });
+                  await viewer?.saveDrawing("nmrview-labels.nii.gz");
                 })
               }
             >
@@ -350,7 +344,7 @@ export function ScanAnnotations({
                     throw new Error(
                       "Annotation dimensions or frame count differ from the loaded scan.",
                     );
-                  commit(imported);
+                  commit({ ...imported, grid: record.grid });
                 });
             }}
           />

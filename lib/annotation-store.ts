@@ -1,4 +1,8 @@
-import { validateAnnotations, type AnnotationRecord } from "./annotations.ts";
+import {
+  legacyGrid,
+  validateAnnotations,
+  type AnnotationRecord,
+} from "./annotations.ts";
 type Entry = {
   record: AnnotationRecord;
   listeners: Set<(record: AnnotationRecord) => void>;
@@ -72,7 +76,14 @@ export function createAnnotationStore(
           let record = validateAnnotations(initial, initial.bitmap);
           let warning: string | undefined;
           try {
-            const stored = await storage.read(key);
+            let stored = await storage.read(key);
+            const oldGrid = stored ? undefined : legacyGrid(initial.grid);
+            if (oldGrid) {
+              const old = await storage.read(
+                JSON.stringify([initial.source, oldGrid]),
+              );
+              stored = old && { ...old, grid: initial.grid };
+            }
             if (stored) {
               const valid = validateAnnotations(stored, stored.bitmap);
               matches(valid);

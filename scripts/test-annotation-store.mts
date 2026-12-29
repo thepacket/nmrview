@@ -5,7 +5,7 @@ const initial: AnnotationRecord = {
   format: "nmrview-annotations",
   version: 1,
   source: "scan",
-  grid: "grid",
+  grid: JSON.stringify({ datatype: 2, bytes: 8 }),
   name: "scan.nii",
   dimensions: [2, 2, 2],
   frames: 1,
@@ -76,6 +76,12 @@ assert.throws(
   () => third.update({ ...third.get(), source: "wrong" }),
   /identity/,
 );
+const old = { ...initial, grid: JSON.stringify({ datatype: 64, bytes: 64 }) };
+disk.set(JSON.stringify([old.source, old.grid]), { ...old, notes: "Old work" });
+const float = { ...initial, grid: JSON.stringify({ datatype: 16, bytes: 32 }) };
+const adopted = (await store.open(float, () => {})).get();
+assert.equal(adopted.notes, "Old work", "finds a scan NiiVue 0.x had widened");
+assert.equal(adopted.grid, float.grid);
 console.log(
   "PASS: shared annotation views, persistent reopening, concurrent read deduplication, failed-write recovery, identity and aggregate label memory.",
 );

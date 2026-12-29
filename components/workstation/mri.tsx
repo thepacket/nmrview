@@ -36,23 +36,25 @@ import {
   Triangle,
   FileDown,
 } from "lucide-react";
-import type {
-  Niivue,
-  NVImage,
-  CompletedMeasurement,
-  CompletedAngle,
-} from "@niivue/niivue";
+import type { NiiVue, NVImage, VolumeUpdate } from "@niivue/niivue";
 import {
   Dialog,
   DialogContent,
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
-import { ScanViewController, type ViewMode } from "@/lib/viewer-state";
+import {
+  getCursor,
+  ScanViewController,
+  setCursor,
+  type ViewMode,
+} from "@/lib/viewer-state";
+import { loadLegacySession } from "@/lib/legacy-session";
+import { setPen as setViewerPen, toMeasurement } from "@/lib/annotation-viewer";
 import type { RepositoryFile } from "@/lib/repositories";
 import { CollectionLibrary } from "./collection-library";
 import { ScanAnnotations } from "./scan-annotations";
-import { annotationSource } from "@/lib/annotations";
+import { annotationSource, type Measurement } from "@/lib/annotations";
 import { StudyComparison } from "./study-comparison";
 import {
   COLLECTION_STORAGE_KEY,
@@ -86,8 +88,10 @@ type Layer = {
   frames: number;
   frame: number;
 };
-// Gap between the axial, coronal, sagittal and 3D tiles in CSS pixels.
+// Gap between the axial, coronal, sagittal and 3D tiles, and cursor thickness,
+// in CSS pixels. NiiVue takes both in canvas pixels.
 const MULTIPLANAR_PAD = 8;
+const CROSSHAIR_WIDTH = 2;
 const MODES = [
   ["3", "Multiplanar + 3D"],
   ["0", "Axial"],
@@ -185,7 +189,7 @@ export default function MRIWorkspace({
   );
   const [notesOpen, setNotesOpen] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null),
-    nv = useRef<Niivue | null>(null),
+    nv = useRef<NiiVue | null>(null),
     files = useRef<HTMLInputElement>(null),
     folder = useRef<HTMLInputElement>(null),
     session = useRef<HTMLInputElement>(null),
@@ -203,15 +207,14 @@ export default function MRIWorkspace({
     [radiological, setRadiological] = useState(false),
     [ruler, setRuler] = useState(true),
     [zoom, setZoom] = useState(1),
+    [sceneLoads, setSceneLoads] = useState(0),
     [gamma, setGamma] = useState(1),
     [expanded, setExpanded] = useState(false),
     [nearest, setNearest] = useState(true),
     [clip, setClip] = useState(2),
     [pos, setPos] = useState<number[]>([0.5, 0.5, 0.5]),
     [mm, setMM] = useState<number[]>([0, 0, 0]),
-    [measurements, setMeasurements] = useState<
-      (CompletedMeasurement | CompletedAngle)[]
-    >([]),
+    [measurements, setMeasurements] = useState<Measurement[]>([]),
     [playing, setPlaying] = useState(false),
     [fps, setFps] = useState(8),
     [pen, setPen] = useState("1"),
@@ -221,17 +224,17 @@ export default function MRIWorkspace({
     const n = nv.current;
     if (!n) return;
     if (n.volumes.length) {
-      setPos(Array.from(n.scene.crosshairPos));
-      setMM(Array.from(n.frac2mm(n.scene.crosshairPos)).slice(0, 3));
+      setPos(getCursor(n));
+      setMM(n.getCrosshairPos());
     }
     setLayers(
       n.volumes.map((v) => ({
         id: v.id,
         name: v.name || "Volume",
-        opacity: v.opacity,
-        colormap: v.colormap,
-        min: v.cal_min ?? 0,
-        max: v.cal_max ?? 1,
+        opacity: v.opacity ?? 1,
+        colormap: (v.colormap ?? "gray").toLowerCase(),
+        min: v.calMin,
+        max: v.calMax,
         dims: Array.from(v.hdr?.dims?.slice(1, 4) || []),
         spacing: Array.from(v.hdr?.pixDims?.slice(1, 4) || []),
         frames: v.nFrame4D || 1,
@@ -268,58 +271,61 @@ export default function MRIWorkspace({
   );
   useEffect(() => {
     let cancelled = false;
-    let instance: Niivue | undefined;
+    let instance: NiiVue | undefined;
     async function start() {
       try {
-        const { Niivue } = await import("@niivue/niivue");
+        const [{ NiiVue }, { shiny }] = await Promise.all([
+          import("@niivue/niivue"),
+          import("@niivue/niivue/assets/matcaps"),
+        ]);
         if (cancelled || !canvas.current) return;
-        instance = new Niivue({
-          isNearestInterpolation: true,
-          backColor: [0.03, 0.045, 0.06, 1],
+        const n = (instance = new NiiVue({
+          volumeIsNearestInterpolation: true,
+          backgroundColor: [0.03, 0.045, 0.06, 1],
           crosshairColor: [1, 0.85, 0.05, 1],
-          show3Dcrosshair: true,
-          gradientAmount: 0.6,
-          crosshairWidth: 0.5,
-          crosshairWidthUnit: "percent",
-          isColorbar: false,
-          isRuler: true,
-          fontMinPx: 13,
-          fontSizeScaling: 0.4,
-          multiplanarShowRender: 1,
-          multiplanarLayout: 0,
-          multiplanarPadPixels: MULTIPLANAR_PAD,
-          dragAndDropEnabled: false,
-          maxDrawUndoBitmaps: 8,
-          isRadiologicalConvention: false,
-        });
-        // NiiVue renders occluded cursor segments at 15% opacity. Keep the
-        // depth cue, but make the cursor readable through a full-head volume.
-        const drawCrosshairs = instance.drawCrosshairs3D.bind(instance);
-        instance.drawCrosshairs3D = (
-          ...args: Parameters<Niivue["drawCrosshairs3D"]>
-        ) => {
-          if (args[0] === false) args[1] = 0.55;
-          drawCrosshairs(...args);
-        };
+          crosshairWidth: CROSSHAIR_WIDTH * devicePixelRatio,
+          crosshairGap: 0,
+          placeholderText: "",
+          // NiiVue draws occluded cursor segments at 15% opacity unless mesh
+          // x-ray sets it. Keep the depth cue, but readable through a full head.
+          meshXRay: 0.55,
+          volumeIllumination: 0.6,
+          matcaps: { shiny },
+          isOrientCubeVisible: false,
+          isRulerVisible: true,
+          showRender: 1,
+          renderDragMode: "rotate",
+          tileMargin: MULTIPLANAR_PAD * devicePixelRatio,
+          isDragDropEnabled: false,
+          sliceAlignment: "image",
+          isSagittalNoseLeft: false,
+        }));
         await instance.attachToCanvas(canvas.current);
         if (cancelled) {
-          instance.cleanup();
+          instance.destroy();
           return;
         }
         mainScan.current = null;
         setCaseContext(null);
         nv.current = instance;
         controller.current = new ScanViewController(instance, rememberMainView);
-        instance.onLocationChange = (location) => {
-          const l = location as { frac: number[]; mm: number[] };
-          if (l.frac) setPos(Array.from(l.frac).slice(0, 3));
-          if (l.mm) setMM(Array.from(l.mm).slice(0, 3));
-        };
-        instance.onIntensityChange = () => sync();
-        instance.onMeasurementCompleted = (m) =>
-          setMeasurements((s) => [...s, m]);
-        instance.onAngleCompleted = (m) => setMeasurements((s) => [...s, m]);
-        instance.onImageLoaded = () => sync();
+        n.addEventListener("locationChange", () => {
+          setPos(getCursor(n));
+          setMM(n.getCrosshairPos());
+        });
+        n.addEventListener("documentLoaded", ({ detail }) => {
+          if (detail.errors.length)
+            toast.error("Part of this session could not be restored.");
+        });
+        n.addEventListener("volumeUpdated", sync);
+        n.addEventListener("volumeLoaded", sync);
+        n.addEventListener("annotationChanged", () =>
+          setMeasurements(
+            n.annotations
+              .filter((a) => a.stats && a.shape?.type.startsWith("measure"))
+              .map((a) => toMeasurement(n, a)),
+          ),
+        );
         // The viewer starts empty: only explicitly imported scans are shown.
         setReady(true);
         sync();
@@ -336,21 +342,13 @@ export default function MRIWorkspace({
       cancelled = true;
       controller.current?.dispose();
       controller.current = null;
-      instance?.cleanup();
+      instance?.destroy();
       nv.current = null;
     };
   }, [sync]);
   useEffect(() => {
-    if (!active) {
-      setPlaying(false);
-      return;
-    }
-    const frame = requestAnimationFrame(() => {
-      nv.current?.resizeListener();
-      nv.current?.drawScene();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [active, ready, panel, expanded]);
+    if (!active) setPlaying(false);
+  }, [active]);
   useEffect(() => {
     if (importTick !== prevImport.current) {
       prevImport.current = importTick;
@@ -360,7 +358,6 @@ export default function MRIWorkspace({
   useEffect(() => {
     if (!nv.current || !ready) return;
     const n = nv.current;
-    const drawing = tool === "draw" || tool === "erase";
     const mapping: { [key: string]: number } = {
       crosshair: 8,
       windowing: 9,
@@ -369,15 +366,15 @@ export default function MRIWorkspace({
       angle: 7,
     };
     const mode = mapping[tool] ?? 8;
-    n.setDrawingEnabled(drawing);
-    if (drawing) n.setPenValue(tool === "erase" ? 0 : Number(pen));
-    n.setMouseEventConfig({
-      leftButton: { primary: mode, withShift: 3, withCtrl: 2 },
-      rightButton: 9,
-      centerButton: 3,
-    });
-    n.setTouchEventConfig({ singleTouch: mode, doubleTouch: 3 });
-  }, [tool, pen, ready]);
+    setViewerPen(
+      n,
+      tool === "draw" ? Number(pen) : tool === "erase" ? 0 : null,
+    );
+    n.primaryDragMode = mode;
+    n.secondaryDragMode = 9;
+    // A replaced study or restored session resets the pen and drag mode, and can
+    // keep the same base id.
+  }, [tool, pen, ready, base?.id, sceneLoads]);
   useEffect(() => {
     if (!playing || !active) return;
     const t = setInterval(() => {
@@ -385,18 +382,17 @@ export default function MRIWorkspace({
       if (!n?.volumes.length) return;
       const v = n.volumes.find((v) => v.id === selected) || n.volumes[0];
       if ((v.nFrame4D || 1) > 1) {
-        n.setFrame4D(v.id, (v.frame4D + 1) % (v.nFrame4D || 1));
+        n.setFrame4D(v.id, ((v.frame4D ?? 0) + 1) % (v.nFrame4D || 1));
         sync();
       } else {
         const axis = layout === "2" ? 0 : layout === "1" ? 1 : 2;
         const dims = n.volumes[0].dimsRAS;
         const step = 1 / Math.max(1, (dims?.[axis + 1] || 100) - 1);
-        const p = Array.from(n.scene.crosshairPos);
+        const p = getCursor(n);
         p[axis] = p[axis] + step > 1 ? 0 : p[axis] + step;
-        n.scene.crosshairPos = p as [number, number, number];
-        n.drawScene();
+        setCursor(n, p);
         setPos(p);
-        setMM(Array.from(n.frac2mm(n.scene.crosshairPos)).slice(0, 3));
+        setMM(n.getCrosshairPos());
       }
     }, 1000 / fps);
     return () => clearInterval(t);
@@ -404,13 +400,11 @@ export default function MRIWorkspace({
   function move(axis: number, value: number) {
     const n = nv.current;
     if (!n) return;
-    const p = Array.from(n.scene.crosshairPos);
+    const p = getCursor(n);
     p[axis] = Math.max(0, Math.min(1, value));
-    n.scene.crosshairPos = p as [number, number, number];
-    n.drawScene();
+    setCursor(n, p);
     setPos(p);
-    const m = n.frac2mm(p);
-    setMM(Array.from(m).slice(0, 3));
+    setMM(n.getCrosshairPos());
   }
   useEffect(
     () => registerMRSAnatomy(() => (busy ? undefined : nv.current?.volumes[0])),
@@ -495,10 +489,10 @@ export default function MRIWorkspace({
           }
           if (action.kind === "sampling") {
             setNearest(action.mode === "native");
-            n.setInterpolation(action.mode === "native");
+            n.volumeIsNearestInterpolation = action.mode === "native";
             return () => {
               setNearest(nearest);
-              n.setInterpolation(nearest);
+              n.volumeIsNearestInterpolation = nearest;
             };
           }
           if (action.kind === "fit") {
@@ -535,19 +529,18 @@ export default function MRIWorkspace({
   function reset() {
     const n = nv.current;
     if (!n) return;
-    n.scene.crosshairPos = [0.5, 0.5, 0.5];
+    setCursor(n, [0.5, 0.5, 0.5]);
     controller.current?.fit();
-    n.setScale(1);
-    n.setGamma(1);
+    n.gamma = 1;
     n.setClipPlane([2, 0, 0]);
-    n.setRenderAzimuthElevation(110, 15);
+    n.azimuth = 110;
+    n.elevation = 15;
     setPos([0.5, 0.5, 0.5]);
-    setMM(Array.from(n.frac2mm(n.scene.crosshairPos)).slice(0, 3));
+    setMM(n.getCrosshairPos());
     setZoom(1);
     setGamma(1);
     setClip(2);
     setPlaying(false);
-    n.drawScene();
   }
   function restoreImages() {
     const n = nv.current;
@@ -555,19 +548,17 @@ export default function MRIWorkspace({
     reset();
     // Recover display settings without replacing scans, labels or measurements.
     const baseVolume = n.volumes[0];
-    n.setOpacity(0, 1);
-    baseVolume.cal_min = baseVolume.robust_min;
-    baseVolume.cal_max = baseVolume.robust_max;
-    n.opts.crosshairColor = [1, 0.85, 0.05, 1];
-    n.opts.crosshairWidthUnit = "percent";
-    n.opts.show3Dcrosshair = true;
-    n.setCrosshairWidth(0.5);
+    void n.setVolume(0, {
+      opacity: 1,
+      calMin: baseVolume.robustMin,
+      calMax: baseVolume.robustMax,
+    });
+    n.crosshairColor = [1, 0.85, 0.05, 1];
+    n.crosshairWidth = CROSSHAIR_WIDTH * devicePixelRatio;
     setCross(true);
     setLayout("3");
-    n.setSliceType(3);
+    n.sliceType = 3;
     setTool("crosshair");
-    n.updateGLVolume();
-    n.resizeListener();
     sync();
     toast.success(
       "Images restored: centered view, visible base layer and automatic contrast.",
@@ -606,7 +597,7 @@ export default function MRIWorkspace({
           const axis = layout === "2" ? 0 : layout === "1" ? 1 : 2;
           move(
             axis,
-            n.scene.crosshairPos[axis] +
+            getCursor(n)[axis] +
               (e.key === "ArrowUp" ? 1 : -1) /
                 Math.max(1, (n.volumes[0]?.dimsRAS?.[axis + 1] || 100) - 1),
           );
@@ -619,15 +610,14 @@ export default function MRIWorkspace({
   function setLayer(id: string, changes: Partial<Layer>) {
     const n = nv.current;
     if (!n) return;
-    const v = n.volumes.find((v) => v.id === id);
-    if (!v) return;
-    if (changes.opacity !== undefined)
-      n.setOpacity(n.volumes.indexOf(v), changes.opacity);
-    if (changes.colormap !== undefined) n.setColormap(id, changes.colormap);
-    if (changes.min !== undefined) v.cal_min = changes.min;
-    if (changes.max !== undefined) v.cal_max = changes.max;
-    n.updateGLVolume();
-    sync();
+    const index = n.volumes.findIndex((v) => v.id === id);
+    if (index < 0) return;
+    const update: VolumeUpdate = {};
+    if (changes.opacity !== undefined) update.opacity = changes.opacity;
+    if (changes.colormap !== undefined) update.colormap = changes.colormap;
+    if (changes.min !== undefined) update.calMin = changes.min;
+    if (changes.max !== undefined) update.calMax = changes.max;
+    void n.setVolume(index, update);
   }
   async function importFiles(
     list: File[],
@@ -644,7 +634,6 @@ export default function MRIWorkspace({
         throw new Error(
           "Please import less than 512 MB at a time. Large studies can exceed browser memory.",
         );
-      const { NVImage } = await import("@niivue/niivue");
       const volumeFiles = list.filter((f) =>
         /\.(nii(\.gz)?|nrrd|mgh|mgz)$/i.test(f.name),
       );
@@ -655,7 +644,7 @@ export default function MRIWorkspace({
       );
       let parsed: NVImage[] = [];
       for (const f of volumeFiles)
-        parsed.push(await NVImage.loadFromFile({ file: f }));
+        parsed.push(await n.prepareVolume({ url: f }));
       if (dicoms.length) {
         setBusy(`Converting ${dicoms.length} DICOM files locally…`);
         const Dcm2niix = await loadDicomConverter();
@@ -681,7 +670,7 @@ export default function MRIWorkspace({
           ]);
           for (const f of result as File[]) {
             if (/\.nii(\.gz)?$/i.test(f.name))
-              parsed.push(await NVImage.loadFromFile({ file: f }));
+              parsed.push(await n.prepareVolume({ url: f }));
           }
         } finally {
           clearTimeout(timeout);
@@ -700,19 +689,19 @@ export default function MRIWorkspace({
         setCollectionSession(null);
       }
       if (replaceStudy) {
-        const drawingCallback = n.onDrawingChanged;
-        n.onDrawingChanged = () => {};
+        // Volumes first: scan annotations ignore changes once their scan is gone.
+        await n.removeAllVolumes();
         n.closeDrawing();
-        n.onDrawingChanged = drawingCallback;
-        n.clearAllMeasurements();
-        setMeasurements([]);
-        for (const v of [...n.volumes]) n.removeVolume(v);
+        n.clearAnnotations();
       }
       for (const v of parsed) {
         if (n.volumes.length) v.opacity = 0.5;
-        n.addVolume(v);
+        await n.addVolume(v);
       }
-      setSelected(parsed[0].id);
+      setSelected(n.volumes.at(-parsed.length)!.id);
+      if (replaceStudy) setSceneLoads((count) => count + 1);
+      // The remounted annotation panel starts in Locate; match it.
+      if (fromCollection) setTool("crosshair");
       toast.success(
         `${parsed.length} volume${parsed.length > 1 ? "s" : ""} imported`,
       );
@@ -725,29 +714,27 @@ export default function MRIWorkspace({
       if (!n) return;
       if (f.size > 512 * 1024 * 1024)
         throw new Error("Session exceeds the 512 MB import limit.");
-      const url = URL.createObjectURL(f);
+      mainScan.current = null;
+      setCaseContext(null);
       try {
-        mainScan.current = null;
-        setCaseContext(null);
-        await n.loadDocumentFromUrl(url);
-        setCollection(null);
-        setCollectionSession(null);
-        setMeasurements([
-          ...(n.document.completedMeasurements || []),
-          ...(n.document.completedAngles || []),
-        ]);
-        setLayout(String(n.opts.sliceType));
-        setCross(n.opts.crosshairWidth > 0);
-        setNearest(n.opts.isNearestInterpolation);
-        n.setHighResolutionCapable(0);
-        // Saved sessions carry their own options; keep the tile spacing.
-        n.opts.multiplanarPadPixels = MULTIPLANAR_PAD;
-        setRadiological(n.opts.isRadiologicalConvention);
-        setPos(Array.from(n.scene.crosshairPos));
-        controller.current?.capture();
-      } finally {
-        URL.revokeObjectURL(url);
+        // Sessions embed their data; never fetch a link from one.
+        await n.loadDocument(f, { resolveUrl: () => null });
+      } catch (error) {
+        if (!String(error).includes("missing version")) throw error;
+        await loadLegacySession(n, f);
       }
+      setCollection(null);
+      setCollectionSession(null);
+      setLayout(String(n.sliceType));
+      // Saved sessions carry their own options; keep this display's sizes.
+      n.tileMargin = MULTIPLANAR_PAD * devicePixelRatio;
+      if (n.crosshairWidth)
+        n.crosshairWidth = CROSSHAIR_WIDTH * devicePixelRatio;
+      setSceneLoads((count) => count + 1);
+      setCross(n.crosshairWidth > 0);
+      setNearest(n.volumeIsNearestInterpolation);
+      setRadiological(n.isRadiological);
+      controller.current?.capture();
     });
   }
   const dims = nv.current?.volumes[0]?.dimsRAS?.slice(1, 4) ||
@@ -831,7 +818,7 @@ export default function MRIWorkspace({
             }
             mainScan.current = { collectionId: collection.id, study, source };
             setCaseContext({ study, source });
-            controller.current?.restore(view);
+            await controller.current?.restore(view);
             sync();
             setDocumentation(collection.documentation);
             setComparing(false);
@@ -1006,7 +993,7 @@ export default function MRIWorkspace({
                   className="btn ghost small"
                   aria-label={`Move ${v.name} up`}
                   onClick={() => {
-                    nv.current?.moveVolumeDown(nv.current.volumes[i]);
+                    nv.current?.moveVolumeDown(i);
                     sync();
                   }}
                 >
@@ -1017,7 +1004,7 @@ export default function MRIWorkspace({
                   className="btn ghost small"
                   aria-label={`Move ${v.name} down`}
                   onClick={() => {
-                    nv.current?.moveVolumeUp(nv.current.volumes[i]);
+                    nv.current?.moveVolumeUp(i);
                     sync();
                   }}
                 >
@@ -1029,14 +1016,10 @@ export default function MRIWorkspace({
                   onClick={() => {
                     const n = nv.current;
                     if (n) {
-                      n.removeVolumeByIndex(i);
+                      void n.removeVolume(i);
                       if (i === 0) {
-                        n.clearAllMeasurements();
-                        const drawingCallback = n.onDrawingChanged;
-                        n.onDrawingChanged = () => {};
                         n.closeDrawing();
-                        n.onDrawingChanged = drawingCallback;
-                        setMeasurements([]);
+                        n.clearAnnotations();
                       }
                       sync();
                     }
@@ -1069,7 +1052,7 @@ export default function MRIWorkspace({
               disabled={!layers.length || !!busy}
               onClick={() =>
                 run("Saving MRI session…", async () => {
-                  await nv.current?.saveDocument("nmrview-session.nvd", true);
+                  await nv.current?.saveDocument("nmrview-session.nvd");
                 })
               }
             >
@@ -1222,7 +1205,7 @@ export default function MRIWorkspace({
             title="Export PNG image"
             onClick={() =>
               run("Exporting image…", async () => {
-                await nv.current?.saveScene("nmrview-mri.png");
+                await nv.current?.saveBitmap("nmrview-mri.png");
               })
             }
           >
@@ -1364,7 +1347,8 @@ export default function MRIWorkspace({
                   ]}
                   onChange={(v) => {
                     setNearest(v === "native");
-                    nv.current?.setInterpolation(v === "native");
+                    if (nv.current)
+                      nv.current.volumeIsNearestInterpolation = v === "native";
                   }}
                 />
               </div>
@@ -1437,8 +1421,8 @@ export default function MRIWorkspace({
                   const v = nv.current?.volumes.find((v) => v.id === selected);
                   if (v)
                     setLayer(selected, {
-                      min: v.robust_min,
-                      max: v.robust_max,
+                      min: v.robustMin,
+                      max: v.robustMax,
                     });
                 }}
               >
@@ -1455,7 +1439,7 @@ export default function MRIWorkspace({
             digits={2}
             onChange={(v) => {
               setGamma(v);
-              nv.current?.setGamma(v);
+              if (nv.current) nv.current.gamma = v;
             }}
           />
           <Range
@@ -1511,8 +1495,9 @@ export default function MRIWorkspace({
               onCheckedChange={(v) => {
                 setCross(v);
                 if (nv.current) {
-                  nv.current.opts.show3Dcrosshair = v;
-                  nv.current.setCrosshairWidth(v ? 0.5 : 0);
+                  nv.current.crosshairWidth = v
+                    ? CROSSHAIR_WIDTH * devicePixelRatio
+                    : 0;
                 }
               }}
             />
@@ -1524,7 +1509,7 @@ export default function MRIWorkspace({
               checked={radiological}
               onCheckedChange={(v) => {
                 setRadiological(v);
-                nv.current?.setRadiologicalConvention(v);
+                if (nv.current) nv.current.isRadiological = v;
               }}
             />
           </div>
@@ -1536,8 +1521,7 @@ export default function MRIWorkspace({
               onCheckedChange={(v) => {
                 setRuler(v);
                 if (nv.current) {
-                  nv.current.opts.isRuler = v;
-                  nv.current.drawScene();
+                  nv.current.isRulerVisible = v;
                 }
               }}
             />
@@ -1558,6 +1542,7 @@ export default function MRIWorkspace({
         {caseContext ? (
           <div className="panel-section">
             <ScanAnnotations
+              key={sceneLoads}
               getViewer={() => nv.current}
               ready={ready}
               source={annotationSource(caseContext.source)}
@@ -1586,15 +1571,11 @@ export default function MRIWorkspace({
                   onClick={() => {
                     const n = nv.current;
                     if (n) {
-                      n.scene.crosshairPos = Array.from(
-                        n.mm2frac(
-                          "distance" in m ? m.startMM : m.firstLineMM.start,
-                        ),
-                      ) as [number, number, number];
-                      n.setSliceType(m.sliceType);
+                      n.sliceType = m.sliceType;
                       setLayout(String(m.sliceType));
-                      n.drawScene();
-                      setPos(Array.from(n.scene.crosshairPos));
+                      n.setCrosshairPos(
+                        "distance" in m ? m.startMM : m.firstLineMM.start,
+                      );
                     }
                   }}
                 >
@@ -1619,8 +1600,7 @@ export default function MRIWorkspace({
                 <button
                   className="btn small"
                   onClick={() => {
-                    nv.current?.clearAllMeasurements();
-                    setMeasurements([]);
+                    nv.current?.clearAnnotations();
                   }}
                 >
                   Clear
@@ -1647,7 +1627,7 @@ export default function MRIWorkspace({
               unit="%"
               onChange={(v) => {
                 setDrawOpacity(v / 100);
-                nv.current?.setDrawOpacity(v / 100);
+                if (nv.current) nv.current.drawOpacity = v / 100;
               }}
             />
             <div className="full-row">
@@ -1663,13 +1643,9 @@ export default function MRIWorkspace({
                 className="btn small"
                 onClick={() =>
                   run("Exporting label map…", async () => {
-                    if (!nv.current?.drawBitmap)
+                    if (!nv.current?.drawingVolume)
                       throw new Error("Draw a label on a slice first.");
-                    await nv.current.saveImage({
-                      filename: "nmrview-labels.nii.gz",
-                      isSaveDrawing: true,
-                      volumeByIndex: 0,
-                    });
+                    await nv.current.saveDrawing("nmrview-labels.nii.gz");
                   })
                 }
               >

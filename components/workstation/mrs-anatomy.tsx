@@ -1,9 +1,9 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import type { MRSMap } from "@/lib/nmr/mrs-client";
-import { Niivue, NVImage } from "@niivue/niivue";
+import { createNiftiHeader, nii2volume, NiiVue } from "@niivue/niivue";
 import { registerScanSource, snapshotCanvas } from "@/lib/assistant/scan";
-import { cloneMRSAnatomy } from "@/lib/nmr/anatomy";
+import { getMRSAnatomy } from "@/lib/nmr/anatomy";
 import { type MRSInfo, voxelMM } from "@/lib/nmr/mrs";
 export function MRSAnatomy({
   info,
@@ -16,7 +16,7 @@ export function MRSAnatomy({
 }) {
   const [ready, setReady] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null),
-    nv = useRef<Niivue | null>(null),
+    nv = useRef<NiiVue | null>(null),
     [error, setError] = useState(""),
     [enabled, setEnabled] = useState(false);
   useEffect(
@@ -42,19 +42,20 @@ export function MRSAnatomy({
   useEffect(() => {
     if (!enabled || !canvas.current) return;
     let cancelled = false;
-    const n = new Niivue({
-      isNearestInterpolation: true,
-      show3Dcrosshair: true,
+    const n = new NiiVue({
+      volumeIsNearestInterpolation: true,
+      crosshairGap: 0,
+      showRender: 1,
+      isOrientCubeVisible: false,
+      sliceAlignment: "image",
     });
     nv.current = n;
     (async () => {
       try {
-        const base = cloneMRSAnatomy();
+        const base = getMRSAnatomy();
         await n.attachToCanvas(canvas.current!);
         if (cancelled) return;
-        n.addVolume(base);
-        n.setSliceType(3);
-        n.updateGLVolume();
+        await n.addVolume(base);
       } catch (e) {
         if (!cancelled) setError((e as Error).message);
       }
@@ -62,7 +63,7 @@ export function MRSAnatomy({
     return () => {
       cancelled = true;
       nv.current = null;
-      n.cleanup();
+      n.destroy();
     };
   }, [enabled]);
   useEffect(() => {
@@ -91,29 +92,27 @@ export function MRSAnatomy({
                 Math.round((255 * value) / Math.max(...map.values, 1e-12)),
               );
           });
-        const bytes = NVImage.createNiftiArray(
+        const header = createNiftiHeader(
           dims,
           [0, 1, 2].map((j) =>
             Math.hypot(...info.affine.slice(0, 3).map((r) => r[j])),
           ),
           info.affine.flat(),
           2,
-          voxels,
         );
-        const vol = await NVImage.loadFromUrl({
-          buffer: bytes.buffer as ArrayBuffer,
-          name: "MRS selected voxel",
+        const added = await n.addVolume({
+          ...nii2volume(header, voxels, "MRS selected voxel"),
           colormap: "warm",
           opacity: 0.5,
-          cal_min: 0,
-          cal_max: map ? 255 : 1,
+          calMin: 0,
+          calMax: map ? 255 : 1,
         });
+        // Overlapping loads: a superseded one removes only its own overlay.
+        for (const old of n.volumes.slice(1))
+          if (stopped ? old === added : old !== added)
+            await n.removeVolume(n.volumes.indexOf(old));
         if (stopped) return;
-        while (n.volumes.length > 1) n.removeVolume(n.volumes.at(-1)!);
-        n.addVolume(vol);
-        n.scene.crosshairPos = Array.from(n.mm2frac(voxelMM(info, selection)));
-        n.updateGLVolume();
-        n.drawScene();
+        n.setCrosshairPos(voxelMM(info, selection) as [number, number, number]);
         setReady(true);
       } catch (e) {
         if (!stopped) setError((e as Error).message);

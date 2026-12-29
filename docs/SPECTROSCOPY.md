@@ -57,7 +57,7 @@ Pin up to three processed selections beside the current selection on a shared am
 
 ### Anatomical location
 
-Load the matching anatomical scan in the main MRI viewer, then explicitly confirm it belongs to the same participant and registered coordinate space. The MRS review makes a separate copy (maximum 128 MB) and overlays the selected encoded voxel. It does not modify the main viewer's labels. Sform is preferred; qform-only NIfTI-1/2 is supported. Geometry is converted to millimetres. Missing, singular or unlocalized geometry disables the link. No registration or subject matching is performed. Voxel extent is not the RF excitation profile.
+Load the matching anatomical scan in the main MRI viewer, then explicitly confirm it belongs to the same participant and registered coordinate space. The MRS review opens the scan in a separate view (maximum 128 MB) and overlays the selected encoded voxel. It does not modify the main viewer's labels. Sform is preferred; qform-only NIfTI-1/2 is supported. Geometry is converted to millimetres. Missing, singular or unlocalized geometry disables the link. No registration or subject matching is performed. Voxel extent is not the RF excitation profile.
 
 ### Basis fitting and maps
 
