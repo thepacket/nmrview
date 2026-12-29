@@ -1,4 +1,5 @@
-import type { Niivue } from "@niivue/niivue";
+import type { NiiVue } from "@niivue/niivue";
+import { getCursor } from "../viewer-state.ts";
 export type ScanSnapshot = {
   image: string;
   label: string;
@@ -30,12 +31,13 @@ export function captureScanSource(id: string) {
     );
   return source.capture();
 }
-export function snapshotCanvas(n: Niivue, label: string): ScanSnapshot {
+export function snapshotCanvas(n: NiiVue, label: string): ScanSnapshot {
   const canvas = n.canvas;
   if (!canvas || !canvas.width || !canvas.height || !n.volumes.length)
     throw new Error("Wait for the scan to finish loading.");
   // Render and copy synchronously: WebGL's default framebuffer may be cleared after the frame.
-  n.drawScene();
+  if (!n.view?.render())
+    throw new Error("Wait for the scan to finish loading.");
   const target = document.createElement("canvas");
   const scale = Math.min(1, 1536 / Math.max(canvas.width, canvas.height));
   target.width = Math.max(1, Math.round(canvas.width * scale));
@@ -55,16 +57,16 @@ export function snapshotCanvas(n: Niivue, label: string): ScanSnapshot {
     metadata: JSON.stringify({
       scope:
         "Rendered viewport only, not the full MRI volume. Display settings and overlays affect appearance.",
-      layout: n.opts.sliceType,
-      radiological: n.opts.isRadiologicalConvention,
-      nativeSampling: n.opts.isNearestInterpolation,
-      cursorFraction: Array.from(n.scene.crosshairPos),
+      layout: n.sliceType,
+      radiological: n.isRadiological,
+      nativeSampling: n.volumeIsNearestInterpolation,
+      cursorFraction: getCursor(n),
       layers: n.volumes.map((v) => ({
         name: v.name,
         dimensions: v.hdr?.dims,
         voxelSpacing: v.hdr?.pixDims,
         frame: v.frame4D,
-        contrast: [v.cal_min, v.cal_max],
+        contrast: [v.calMin, v.calMax],
         opacity: v.opacity,
       })),
     }).slice(0, 12000),

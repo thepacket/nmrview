@@ -58,6 +58,7 @@ export const annotationSchema = z.object({
     .max(2000),
 });
 export type AnnotationMetadata = z.infer<typeof annotationSchema>;
+export type Measurement = AnnotationMetadata["measurements"][number]["value"];
 export type AnnotationRecord = AnnotationMetadata & {
   bitmap: Uint8Array | null;
 };
@@ -82,12 +83,23 @@ export function validateAnnotations(
     );
   return { ...record, bitmap };
 }
+/** The same scan's grid as NiiVue 0.x saw it: it widened these voxel types. */
+export function legacyGrid(grid: string): string | undefined {
+  const value = JSON.parse(grid);
+  const datatype = { 8: 64, 16: 64, 768: 64, 256: 4 }[value.datatype as number];
+  return datatype
+    ? JSON.stringify({ ...value, datatype, bytes: value.bytes * 2 })
+    : undefined;
+}
 export function assertAnnotationTarget(
   record: AnnotationRecord,
   source: string,
   grid: string,
 ) {
-  if (record.source !== source || record.grid !== grid)
+  if (
+    record.source !== source ||
+    ![grid, legacyGrid(grid)].includes(record.grid)
+  )
     throw new Error(
       "Annotations belong to a different scan or voxel grid. Load their original scan first.",
     );

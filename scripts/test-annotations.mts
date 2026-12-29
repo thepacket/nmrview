@@ -10,7 +10,7 @@ const record: AnnotationRecord = {
   format: "nmrview-annotations",
   version: 1,
   source: "dataset/participant/scan",
-  grid: "grid",
+  grid: JSON.stringify({ datatype: 2, bytes: 8 }),
   name: "scan.nii",
   dimensions: [2, 2, 2],
   frames: 2,
@@ -42,7 +42,12 @@ assert.throws(
   /different scan/,
 );
 assert.throws(
-  () => assertAnnotationTarget(result, record.source, "changed grid"),
+  () =>
+    assertAnnotationTarget(
+      result,
+      record.source,
+      JSON.stringify({ datatype: 4, bytes: 16 }),
+    ),
   /different scan/,
 );
 assert.throws(

@@ -7,8 +7,13 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { ScanViewController, type ViewMode } from "@/lib/viewer-state";
-import type { Niivue } from "@niivue/niivue";
+import {
+  ScanViewController,
+  getCursor,
+  setCursor,
+  type ViewMode,
+} from "@/lib/viewer-state";
+import type { NiiVue } from "@niivue/niivue";
 import { type RepositoryFile } from "@/lib/repositories";
 import type { Study, StudyCollection } from "@/lib/study-collection";
 import { ComparisonPlanner } from "./comparison-planner";
@@ -608,7 +613,7 @@ function ComparisonPane({
   const [viewMode, setViewMode] = useState<ViewMode>("fit");
   const controller = useRef<ScanViewController | null>(null);
   const canvas = useRef<HTMLCanvasElement>(null),
-    viewer = useRef<Niivue | null>(null),
+    viewer = useRef<NiiVue | null>(null),
     local = useRef<File | null>(null),
     locationHandler = useRef(onLocation),
     applying = useRef(false);
@@ -653,7 +658,7 @@ function ComparisonPane({
       abort.signal,
       AbortSignal.timeout(5 * 60 * 1000),
     ]);
-    let n: Niivue | undefined;
+    let n: NiiVue | undefined;
     let releaseMemory: (() => void) | undefined;
     geometryHandler.current(undefined);
     setReady(false);
@@ -664,16 +669,29 @@ function ComparisonPane({
     local.current = null;
     (async () => {
       try {
-        const { Niivue, NVImage } = await import("@niivue/niivue");
+        const { NiiVue } = await import("@niivue/niivue");
         signal.throwIfAborted();
         const prepared = await loadComparisonScan(file, signal, (message) => {
           if (!signal.aborted) setStatus(message);
         });
         signal.throwIfAborted();
+        const nv = new NiiVue({
+          volumeIsNearestInterpolation: true,
+          backgroundColor: [0.03, 0.045, 0.06, 1],
+          crosshairColor: [1, 0.85, 0.05, 1],
+          crosshairWidth: 2 * devicePixelRatio,
+          crosshairGap: 0,
+          placeholderText: "",
+          isDragDropEnabled: false,
+          showRender: 0,
+          isOrientCubeVisible: false,
+          sliceAlignment: "image",
+        });
+        n = nv;
         setStatus("Waiting to open image…");
         const image = await comparisonMemory.parse(signal, async () => {
           setStatus("Opening image…");
-          const image = await NVImage.loadFromFile({ file: prepared });
+          const image = await nv.prepareVolume({ url: prepared });
           signal.throwIfAborted();
           if (!image.img) throw new Error("The scan contains no image data.");
           if (image.img.byteLength > 256 * 1024 * 1024)
@@ -689,19 +707,9 @@ function ComparisonPane({
           requestAnimationFrame(() => resolve()),
         );
         signal.throwIfAborted();
-        n = new Niivue({
-          isNearestInterpolation: true,
-          backColor: [0.03, 0.045, 0.06, 1],
-          crosshairColor: [1, 0.85, 0.05, 1],
-          crosshairWidth: 0.5,
-          crosshairWidthUnit: "percent",
-          dragAndDropEnabled: false,
-          maxDrawUndoBitmaps: 8,
-          multiplanarShowRender: 0,
-        });
         await n.attachToCanvas(canvas.current!);
         if (abort.signal.aborted) {
-          n.cleanup();
+          n.destroy();
           releaseMemory?.();
           return;
         }
@@ -710,16 +718,15 @@ function ComparisonPane({
           requestAnimationFrame(() => resolve()),
         );
         signal.throwIfAborted();
-        n.addVolume(image);
+        await n.addVolume(image);
+        signal.throwIfAborted();
         const points = image.matRAS
           ? [
               [0, 0, 0],
               [1, 0, 0],
               [0, 1, 0],
               [0, 0, 1],
-            ].map((point) =>
-              Array.from(image.vox2mm(point, image.matRAS!)).slice(0, 3),
-            )
+            ].map((point) => nv.vox2mm(point as [number, number, number])!)
           : [];
         geometryHandler.current(
           scanGeometry(
@@ -728,12 +735,10 @@ function ComparisonPane({
             image.hdr?.xyzt_units || 0,
           ),
         );
-        n.setSliceType(Number(layout));
-        n.onLocationChange = (value) => {
-          const frac = (value as { frac?: number[] }).frac;
-          if (frac && !applying.current)
-            locationHandler.current(Array.from(frac).slice(0, 3));
-        };
+        n.sliceType = Number(layout);
+        n.addEventListener("locationChange", () => {
+          if (!applying.current) locationHandler.current(getCursor(nv));
+        });
         viewer.current = n;
         local.current = prepared;
         controller.current = new ScanViewController(n, (view) => {
@@ -742,16 +747,17 @@ function ComparisonPane({
           setContrast(view.contrast);
           viewHandler.current(view);
         });
-        if (initial.current) controller.current.restore(initial.current);
+        if (initial.current) await controller.current.restore(initial.current);
         else controller.current.fit();
-        setZoom(n.scene.pan2Dxyzmm[3]);
+        signal.throwIfAborted();
+        setZoom(n.pan2Dxyzmm[3]);
         setFrames(image.nFrame4D || 1);
-        setFrame(image.frame4D);
-        setContrast([image.cal_min ?? 0, image.cal_max ?? 1]);
+        setFrame(n.volumes[0].frame4D || 0);
+        setContrast([n.volumes[0].calMin, n.volumes[0].calMax]);
         setReady(true);
         setStatus("");
       } catch (e) {
-        n?.cleanup();
+        n?.destroy();
         n = undefined;
         releaseMemory?.();
         if (!abort.signal.aborted) {
@@ -766,7 +772,7 @@ function ComparisonPane({
       controller.current = null;
       viewer.current = null;
       local.current = null;
-      n?.cleanup();
+      n?.destroy();
       releaseMemory?.();
     };
   }, [file, attempt]);
@@ -777,10 +783,10 @@ function ComparisonPane({
     const n = viewer.current;
     if (!n || !location || location.from === slotId) return;
     applying.current = true;
-    n.scene.crosshairPos = location.frac.map((v) =>
-      Math.max(0, Math.min(1, v)),
-    ) as [number, number, number];
-    n.drawScene();
+    setCursor(
+      n,
+      location.frac.map((v) => Math.max(0, Math.min(1, v))),
+    );
     applying.current = false;
     captureView();
   }, [location, ready, slotId]);
@@ -791,9 +797,7 @@ function ComparisonPane({
     next[index] = value;
     if (next[1] <= next[0]) return;
     setContrast(next);
-    n.volumes[0].cal_min = next[0];
-    n.volumes[0].cal_max = next[1];
-    n.updateGLVolume();
+    void n.setVolume(0, { calMin: next[0], calMax: next[1] });
     captureView();
   }
   return (
@@ -916,9 +920,8 @@ function ComparisonPane({
           disabled={!ready}
           onClick={() => {
             const n = viewer.current!;
-            n.scene.crosshairPos = [0.5, 0.5, 0.5];
+            setCursor(n, [0.5, 0.5, 0.5]);
             controller.current?.fit();
-            n.drawScene();
             captureView();
           }}
         >
